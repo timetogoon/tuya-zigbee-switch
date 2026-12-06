@@ -1,0 +1,177 @@
+name: Build Moes MultiClick
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply pinned multi-click and single-click binding changes
+        run: |
+          git config user.name "Moes CI"
+          git config user.email "moes-ci@example.invalid"
+          git fetch --no-tags https://github.com/szbotms/tuya-zigbee-switch.git refs/heads/feat/multiclick-phase2-binding:refs/remotes/multiclick/phase2
+          BASE=dbeade2c0a98135882c7ea994fdcff918fb814e7
+          FEATURE=$(git rev-parse 'dbc9310^{commit}')
+          START=$(git rev-parse '33a47c1^')
+          git merge-base --is-ancestor 33a47c1 "$FEATURE"
+          git merge-base --is-ancestor 86ed45f "$FEATURE"
+          git checkout --detach "$BASE"
+          git diff --binary "$START" "$FEATURE" > /tmp/moes-multiclick.patch
+          git apply --3way --index /tmp/moes-multiclick.patch
+          grep -q 'max_press_count' helper_scripts/templates/switch_custom.js.jinja
+          grep -q 'single_click' helper_scripts/templates/switch_custom.js.jinja
+          printf '1.1.4\n' > VERSION
+          git add VERSION
+          git commit -m "Moes experimental multi-click build (phase 1 and 2)"
+          printf 'base=%s\nfeature=%s\n' "$BASE" "$FEATURE" > /tmp/moes-source.txt
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make python3 python3-venv yq unzip wget gcc-arm-none-eabi srecord
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Silicon Labs tools
+        uses: actions/cache@v4
+        with:
+          path: silabs_tools
+          key: silabs-tools-2025.6.2
+
+      - name: Install Silicon Labs SDK only
+        run: |
+          make silabs/tools/all
+          make setup_venv
+
+      - name: Add Moes definitions for this build
+        run: |
+          source .venv/bin/activate
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          p = Path('device_db.yaml')
+          db = yaml.safe_load(p.read_text())
+          base = db['REMOTE_TUYA_TS0041']
+          variants = [
+              ('REMOTE_TUYA_SWITCH_TS0042_DF', 'TS0042', 'dfgbtub0', 'TS0042-DF', 'SA4d;IC0i;SB0d;ID1i;', 50001),
+              ('REMOTE_TUYA_SWITCH_TS0043_2', 'TS0043', 'w8jwkczz', 'TS0043-W8', 'SA4d;IC0i;SB0d;ID1i;SA3d;IC2i;', 50002),
+          ]
+          assert base['config_str'] == '4upl1fcj;TS0041-TUYA;SA4d;IC0i;BTA0;M;'
+          assert base['firmware_image_type'] == 43579
+          selected = {'REMOTE_TUYA_TS0041': dict(base)}
+          for key, stock, manufacturer, model, pins, image_type in variants:
+              for other_key, other in db.items():
+                  if other_key != key and other.get('firmware_image_type') == image_type:
+                      raise SystemExit(f'OTA image type {image_type} already used by {other_key}')
+                  if other_key != key and str(other.get('config_str', '')).split(';')[1:2] == [model]:
+                      raise SystemExit(f'Model {model} already defined by {other_key}')
+              entry = dict(base)
+              entry.update(human_name=f'Moes {stock} wireless switch', category='remote',
+                           power='CR2430', neutral='without', output='nothing', device_type='end_device',
+                           stock_model_name=stock, stock_manufacturer_name='_TZ3000_' + manufacturer,
+                           stock_converter_manufacturer='Tuya', stock_converter_model=stock,
+                           override_z2m_device=None, tuya_module='ZS3L', mcu_family='Silabs',
+                           mcu='EFR32MG21A020F768IM32',
+                           config_str=f'{manufacturer};{model};{pins}BTA0;M;', alt_config_str=None,
+                           old_manufacturer_names=None, old_zb_models=None,
+                           stock_manufacturer_id=None, stock_image_type=None,
+                           firmware_image_type=image_type, build=True, status='mostly_supported',
+                           info='SWD installation; test each button and binding before deployment.',
+                           threads=None, store=None)
+              db[key] = selected[key] = entry
+              print(key, entry['config_str'], image_type)
+          p.write_text(yaml.safe_dump(db, sort_keys=False, allow_unicode=True))
+          Path('moes_device_db.yaml').write_text(yaml.safe_dump(selected, sort_keys=False, allow_unicode=True))
+          PY
+
+      - name: Build three End Device firmwares only
+        run: |
+          source .venv/bin/activate
+          make tools/clean_z2m_index
+          mkdir -p dist/TS0041 dist/TS0042 dist/TS0043
+          for spec in 'TS0041 REMOTE_TUYA_TS0041' 'TS0042 REMOTE_TUYA_SWITCH_TS0042_DF' 'TS0043 REMOTE_TUYA_SWITCH_TS0043_2'; do
+            read -r short board <<< "$spec"
+            BOARD="$board" DEVICE_TYPE=end_device make board/build FILE_VERSION=0x11043000
+            find build/silabs/zigbee/build/release -maxdepth 1 -type f \( \
+              -name '*.elf' -o -name '*.map' \) -exec cp {} "dist/$short/" \;
+          done
+
+      - name: Prepare firmware, bootloader and full flash HEX
+        run: |
+          mkdir -p dist/TS0041 dist/TS0042 dist/TS0043
+          boot=bin/efr32mg21_bootloader_generic.s37
+          if [ ! -s "$boot" ]; then
+            make silabs/bootloader_build
+            boot=build/silabs/bootloader/build/release/bootloader.s37
+          fi
+          test -s "$boot"
+          cp "$boot" dist/efr32mg21_bootloader_generic.s37
+          for spec in 'TS0041 REMOTE_TUYA_TS0041 TS0041-TUYA' 'TS0042 REMOTE_TUYA_SWITCH_TS0042_DF TS0042-DF' 'TS0043 REMOTE_TUYA_SWITCH_TS0043_2 TS0043-W8'; do
+            read -r short board model <<< "$spec"
+            dir="bin/end_device/${board}_END_DEVICE"
+            shopt -s nullglob
+            apps=("$dir"/*.s37)
+            if [ "${#apps[@]}" -ne 1 ]; then
+              echo "Expected exactly one application S37 in $dir" >&2
+              exit 1
+            fi
+            cp "${apps[0]}" "$dir"/*.zigbee "dist/$short/"
+            srec_cat "$boot" -Motorola "${apps[0]}" -Motorola -o "dist/$short/${model}_full_flash.hex" -Intel
+            srec_info "dist/$short/${model}_full_flash.hex" -Intel
+          done
+
+      - name: Generate converter and local OTA index for three models
+        run: |
+          source .venv/bin/activate
+          python3 helper_scripts/make_z2m_custom_converters.py moes_device_db.yaml > dist/moes_custom.js
+          cp moes_device_db.yaml dist/
+          git rev-parse HEAD > dist/source_commit.txt
+          cp /tmp/moes-source.txt dist/source_base_and_feature.txt
+          python3 - <<'PY'
+          import json, struct, shutil
+          from pathlib import Path
+          root = Path('dist')
+          image_dir = root / 'images' / 'moes_multiclick'
+          image_dir.mkdir(parents=True, exist_ok=True)
+          index = []
+          for short, model, manuf, image_type in [
+              ('TS0041', 'TS0041-TUYA', '4upl1fcj', 43579),
+              ('TS0042', 'TS0042-DF', 'dfgbtub0', 50001),
+              ('TS0043', 'TS0043-W8', 'w8jwkczz', 50002),
+          ]:
+              files = [p for p in (root / short).glob('*.zigbee') if not p.name.endswith('-forced.zigbee')]
+              assert len(files) == 1, (short, files)
+              src = files[0]
+              data = src.read_bytes()
+              magic, hdr_version, hdr_len, fields, code, typ, version = struct.unpack_from('<IHHHHHI', data)
+              assert (magic, code, typ, version) == (0x0BEEF11E, 4169, image_type, 0x11043000), (short, code, typ, hex(version))
+              assert struct.unpack_from('<I', data, 52)[0] == len(data), short
+              name = f'{model}-1.1.4-multiclick.zigbee'
+              shutil.copyfile(src, image_dir / name)
+              index.append({'url': f'images/moes_multiclick/{name}', 'modelId': model,
+                            'manufacturerName': [manuf], 'manufacturerCode': code,
+                            'imageType': typ, 'fileVersion': version})
+          (root / 'moes_multiclick_ota_index.json').write_text(json.dumps(index, indent=2) + '\n')
+          PY
+          node --check dist/moes_custom.js
+          (cd dist && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+
+      - name: Upload firmware archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: Moes-TS0041-TS0042-TS0043-MultiClick
+          path: dist/
+          if-no-files-found: error
