@@ -151,21 +151,27 @@ jobs:
               if (attribute_id == ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_MAX_PRESS_COUNT''')
 
           p = 'src/silabs/hal/zigbee.c'
-          # The SDK fill macro returns the frame LENGTH (zero on failure),
-          # not sl_status_t. Otherwise every valid gesture report is discarded.
-          edit(p, '''    sl_status_t st =
-                  sl_zigbee_af_fill_command_global_server_to_client_report_attributes(
-                      cluster_id, buf, 3 + value_len);
-              if (st != SL_STATUS_OK)
-                  return HAL_ZIGBEE_ERR_SEND_FAILED;
-              sl_zigbee_af_set_command_endpoints(endpoint, endpoint);
-              st = sl_zigbee_af_send_command_unicast_to_bindings();''', '''    uint16_t frame_len =
-                  sl_zigbee_af_fill_command_global_server_to_client_report_attributes(
-                      cluster_id, buf, 3 + value_len);
-              if (frame_len == 0)
-                  return HAL_ZIGBEE_ERR_SEND_FAILED;
-              sl_zigbee_af_set_command_endpoints(endpoint, endpoint);
-              sl_status_t st = sl_zigbee_af_send_command_unicast_to_bindings();''')
+          # Change only the check of the fill result, within the report function.
+          path = Path(p)
+          source = path.read_text()
+          functions = list(re.finditer(
+              r'(?ms)^[ \t]*hal_zigbee_status_t\s+hal_zigbee_send_report_attr\s*\([^;{}]*\)\s*\{.*?^\}',
+              source))
+          if len(functions) != 1:
+              raise SystemExit(f'{p}: report function definitions found: {len(functions)}')
+          fn = functions[0]
+          body = fn.group(0)
+          pattern = (
+              r'(?P<fill>\b(?P<var>\w+)\s*=\s*'
+              r'sl_zigbee_af_fill_command_global_server_to_client_report_attributes\s*\([^;]*\)\s*;\s*'
+              r'if\s*\(\s*)(?P=var)\s*!=\s*SL_STATUS_OK(?=\s*\))'
+          )
+          hits = list(re.finditer(pattern, body))
+          if len(hits) != 1:
+              raise SystemExit(f'{p}: expected one fill-result check, found {len(hits)}:\n{body}')
+          hit = hits[0]
+          fixed = body[:hit.start()] + hit.group('fill') + hit.group('var') + ' == 0U' + body[hit.end():]
+          path.write_text(source[:fn.start()] + fixed + source[fn.end():])
           print('Silabs gesture report: corrected frame-length check')
           edit(p, '#include "hal/zigbee.h"', '''#include "hal/zigbee.h"
           #include "hal/tasks.h"
