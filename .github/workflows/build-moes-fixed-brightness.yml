@@ -31,6 +31,7 @@ jobs:
           grep -q 'single_click' helper_scripts/templates/switch_custom.js.jinja
           python3 - <<'PY'
           from pathlib import Path
+          import re
 
           def edit(path, old, new):
               p = Path(path)
@@ -95,7 +96,33 @@ jobs:
               endpoint->clusters''')
           edit(c, 'attribute_count = 11;', 'attribute_count = 13;')
           # Only confirmed single-click, toggle_simple, remote (no local relay).
-          edit(c, '    hal_zigbee_cmd c = build_onoff_cmd(cluster->endpoint, cmd_id);\n    hal_zigbee_send_cmd_to_bindings(&c);\n}\n// Send OnOff command based on ON', '''#ifdef HAL_SILABS
+          def insert_before_binding_send(path, code):
+              p = Path(path)
+              s = p.read_text()
+              # Match the definition (not its forward declaration), then only
+              # search inside that function for the original command creation.
+              signature = r'(?m)^static\s+void\s+switch_cluster_send_binding_on\s*\([^;{}]*\)\s*\{'
+              matches = list(re.finditer(signature, s))
+              if len(matches) != 1:
+                  raise SystemExit(f'{path}: expected one binding function definition, found {len(matches)}')
+              begin = matches[0].end()
+              depth = 1
+              end = begin
+              while end < len(s) and depth:
+                  depth += (s[end] == '{') - (s[end] == '}')
+                  end += 1
+              if depth:
+                  raise SystemExit(f'{path}: unbalanced binding function')
+              body = s[begin:end-1]
+              anchor = r'(?m)^[ \t]*hal_zigbee_cmd\s+c\s*=\s*build_onoff_cmd\s*\(\s*cluster->endpoint\s*,\s*cmd_id\s*\)\s*;'
+              hits = list(re.finditer(anchor, body))
+              if len(hits) != 1:
+                  raise SystemExit(f'{path}: binding function has {len(hits)} command anchors:\n{body}')
+              pos = begin + hits[0].start()
+              p.write_text(s[:pos] + code + s[pos:])
+              print(f'{path}: fixed brightness hook inserted in switch_cluster_send_binding_on')
+
+          insert_before_binding_send(c, '''#ifdef HAL_SILABS
               if (cmd_id == ZCL_CMD_ONOFF_TOGGLE && cluster->on_brightness_pct != 0 &&
                   cluster->binded_mode == ZCL_ONOFF_CONFIGURATION_BINDED_MODE_SINGLE_CLICK &&
                   cluster->action == ZCL_ONOFF_CONFIGURATION_SWITCH_ACTION_TOGGLE_SIMPLE &&
@@ -105,10 +132,7 @@ jobs:
                                         cluster->on_transition_ms)) return;
               }
           #endif
-              hal_zigbee_cmd c = build_onoff_cmd(cluster->endpoint, cmd_id);
-              hal_zigbee_send_cmd_to_bindings(&c);
-          }
-          // Send OnOff command based on ON''')
+          ''')
           edit(c, 'void switch_cluster_on_button_press(zigbee_switch_cluster *cluster) {\n', '''void switch_cluster_on_button_press(zigbee_switch_cluster *cluster) {
           #ifdef HAL_SILABS
               moes_fixed_cancel(cluster->endpoint);
@@ -311,6 +335,21 @@ jobs:
           git add VERSION
           git commit -m "Moes multi-click build with fixed brightness"
           printf 'base=%s\nfeature=%s\n' "$BASE" "$FEATURE" > /tmp/moes-source.txt
+
+      - name: Save patched source for diagnostics
+        run: |
+          mkdir -p moes-patch-debug
+          cp src/zigbee/switch_cluster.c src/zigbee/switch_cluster.h moes-patch-debug/
+          cp src/silabs/hal/zigbee.c moes-patch-debug/silabs_zigbee.c
+          cp src/device_config/nvm_items.h helper_scripts/templates/switch_custom.js.jinja moes-patch-debug/
+          git show --format=fuller --binary HEAD > moes-patch-debug/patched_commit.diff
+
+      - name: Upload patched source for diagnostics
+        uses: actions/upload-artifact@v4
+        with:
+          name: Moes-FixedBrightness-patched-source
+          path: moes-patch-debug/
+          if-no-files-found: error
 
       - name: Install dependencies
         run: |
