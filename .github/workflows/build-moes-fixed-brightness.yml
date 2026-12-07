@@ -1,0 +1,457 @@
+name: Build Moes MultiClick Fixed Brightness
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply pinned multi-click and single-click binding changes
+        run: |
+          git config user.name "Moes CI"
+          git config user.email "moes-ci@example.invalid"
+          git fetch --no-tags https://github.com/szbotms/tuya-zigbee-switch.git refs/heads/feat/multiclick-phase2-binding:refs/remotes/multiclick/phase2
+          BASE=dbeade2c0a98135882c7ea994fdcff918fb814e7
+          FEATURE=$(git rev-parse 'dbc9310^{commit}')
+          START=$(git rev-parse '33a47c1^')
+          git merge-base --is-ancestor 33a47c1 "$FEATURE"
+          git merge-base --is-ancestor 86ed45f "$FEATURE"
+          git checkout --detach "$BASE"
+          git diff --binary "$START" "$FEATURE" > /tmp/moes-multiclick.patch
+          git apply --3way --index /tmp/moes-multiclick.patch
+          grep -q 'max_press_count' helper_scripts/templates/switch_custom.js.jinja
+          grep -q 'single_click' helper_scripts/templates/switch_custom.js.jinja
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def edit(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              if s.count(old) != 1:
+                  raise SystemExit(f'{path}: expected one anchor, found {s.count(old)}: {old[:120]}')
+              p.write_text(s.replace(old, new, 1))
+
+          c = 'src/zigbee/switch_cluster.c'
+          h = 'src/zigbee/switch_cluster.h'
+          # Do not change the existing NVM switch/gesture record layouts.
+          edit(h, 'attr_infos[11]', 'attr_infos[13]')
+          edit(h, '    uint32_t             single_click_binding_config;', '''    uint32_t             single_click_binding_config;
+              uint8_t              on_brightness_pct;
+              uint16_t             on_transition_ms;
+              uint8_t              saved_on_brightness_pct;
+              uint16_t             saved_on_transition_ms;''')
+          edit('src/device_config/nvm_items.h', '#endif /* DEVICE_CONFIG_NVM_ITEMS_H_ */', '''// Separate record, following the five gesture records (35..39).
+          #define NV_ITEM_SWITCH_ON_BRIGHTNESS(idx) (40 + (idx))
+          #endif /* DEVICE_CONFIG_NVM_ITEMS_H_ */''')
+          edit(c, '#include "zigbee_commands.h"', '''#include "zigbee_commands.h"
+          #define MOES_ATTR_ON_BRIGHTNESS 0xff0a
+          #define MOES_ATTR_ON_TRANSITION 0xff0b
+          #ifdef HAL_SILABS
+          bool moes_fixed_toggle(uint8_t endpoint, uint8_t pct, uint16_t transition_ms);
+          void moes_fixed_cancel(uint8_t endpoint);
+          #endif
+          static void moes_brightness_load(zigbee_switch_cluster *cluster) {
+              uint8_t data[3] = {0, 0, 0};
+              cluster->on_brightness_pct = 0;
+              cluster->on_transition_ms = 0;
+              if (hal_nvm_read(NV_ITEM_SWITCH_ON_BRIGHTNESS(cluster->switch_idx),
+                               sizeof(data), data) == HAL_NVM_SUCCESS) {
+                  uint16_t ms = (uint16_t)data[1] | ((uint16_t)data[2] << 8);
+                  if (data[0] <= 100 && ms <= 10000) {
+                      cluster->on_brightness_pct = data[0];
+                      cluster->on_transition_ms = ms;
+                  }
+              }
+              cluster->saved_on_brightness_pct = cluster->on_brightness_pct;
+              cluster->saved_on_transition_ms = cluster->on_transition_ms;
+          }
+          static void moes_brightness_save(zigbee_switch_cluster *cluster) {
+              uint8_t data[3] = {cluster->on_brightness_pct,
+                  (uint8_t)cluster->on_transition_ms, (uint8_t)(cluster->on_transition_ms >> 8)};
+              if (cluster->on_brightness_pct > 100 || cluster->on_transition_ms > 10000 ||
+                  hal_nvm_write(NV_ITEM_SWITCH_ON_BRIGHTNESS(cluster->switch_idx),
+                                sizeof(data), data) != HAL_NVM_SUCCESS) {
+                  cluster->on_brightness_pct = cluster->saved_on_brightness_pct;
+                  cluster->on_transition_ms = cluster->saved_on_transition_ms;
+                  return;
+              }
+              cluster->saved_on_brightness_pct = cluster->on_brightness_pct;
+              cluster->saved_on_transition_ms = cluster->on_transition_ms;
+          }''')
+          edit(c, '    load_gesture_config(cluster);', '    load_gesture_config(cluster);\n    moes_brightness_load(cluster);')
+          edit(c, '    // Configuration\n    endpoint->clusters', '''    SETUP_ATTR(11, MOES_ATTR_ON_BRIGHTNESS, ZCL_DATA_TYPE_UINT8,
+                         ATTR_WRITABLE, cluster->on_brightness_pct);
+              SETUP_ATTR(12, MOES_ATTR_ON_TRANSITION, ZCL_DATA_TYPE_UINT16,
+                         ATTR_WRITABLE, cluster->on_transition_ms);
+              // Configuration
+              endpoint->clusters''')
+          edit(c, 'attribute_count = 11;', 'attribute_count = 13;')
+          # Only confirmed single-click, toggle_simple, remote (no local relay).
+          edit(c, '    hal_zigbee_cmd c = build_onoff_cmd(cluster->endpoint, cmd_id);\n    hal_zigbee_send_cmd_to_bindings(&c);\n}\n// Send OnOff command based on ON', '''#ifdef HAL_SILABS
+              if (cmd_id == ZCL_CMD_ONOFF_TOGGLE && cluster->on_brightness_pct != 0 &&
+                  cluster->binded_mode == ZCL_ONOFF_CONFIGURATION_BINDED_MODE_SINGLE_CLICK &&
+                  cluster->action == ZCL_ONOFF_CONFIGURATION_SWITCH_ACTION_TOGGLE_SIMPLE &&
+                  cluster->mode != ZCL_ONOFF_CONFIGURATION_SWITCH_TYPE_TOGGLE &&
+                  relay_clusters_cnt == 0) {
+                  if (moes_fixed_toggle(cluster->endpoint, cluster->on_brightness_pct,
+                                        cluster->on_transition_ms)) return;
+              }
+          #endif
+              hal_zigbee_cmd c = build_onoff_cmd(cluster->endpoint, cmd_id);
+              hal_zigbee_send_cmd_to_bindings(&c);
+          }
+          // Send OnOff command based on ON''')
+          edit(c, 'void switch_cluster_on_button_press(zigbee_switch_cluster *cluster) {\n', '''void switch_cluster_on_button_press(zigbee_switch_cluster *cluster) {
+          #ifdef HAL_SILABS
+              moes_fixed_cancel(cluster->endpoint);
+          #endif
+          ''')
+          edit(c, '                                  uint16_t attribute_id) {\n    if (attribute_id == ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_MAX_PRESS_COUNT', '''                                  uint16_t attribute_id) {
+          #ifdef HAL_SILABS
+              moes_fixed_cancel(cluster->endpoint);
+          #endif
+              if (attribute_id == MOES_ATTR_ON_BRIGHTNESS || attribute_id == MOES_ATTR_ON_TRANSITION) {
+                  moes_brightness_save(cluster);
+                  cluster->single_click_binding_armed = false;
+                  if (!cluster->button->pressed) cancel_press_sequence(cluster);
+                  return;
+              }
+              if (attribute_id == ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_MAX_PRESS_COUNT''')
+
+          p = 'src/silabs/hal/zigbee.c'
+          edit(p, '#include "hal/zigbee.h"', '''#include "hal/zigbee.h"
+          #include "hal/tasks.h"
+          #include "stack/include/binding-table.h"
+          #include "stack/include/stack-info.h"''')
+          # Use AF's own sequence generator and send through binding index so address discovery is supported.
+          impl = r'''
+          /* Moes fixed-on-level: one unicast OnOff binding and a matching Level binding.
+           * Groups/multiple OnOff targets retain native Toggle. No stale guessed state.
+           * A failed or timed-out read deliberately sends no command. */
+          #define MOES_FIXED_SLOTS 5
+          #define MOES_FIXED_TIMEOUT_MS 2500
+
+          typedef struct {
+              bool active;
+              bool initialized;
+              uint8_t endpoint, on_index, level_index, sequence, pct;
+              uint16_t transition_ms;
+              sl_zigbee_binding_table_entry_t target;
+              hal_task_t timer;
+          } moes_fixed_pending_t;
+          static moes_fixed_pending_t moes_pending[MOES_FIXED_SLOTS];
+          static bool moes_owns_short_poll;
+
+          static bool moes_same_target(const sl_zigbee_binding_table_entry_t *a,
+                                       const sl_zigbee_binding_table_entry_t *b) {
+              return a->type == SL_ZIGBEE_UNICAST_BINDING &&
+                     b->type == SL_ZIGBEE_UNICAST_BINDING &&
+                     a->local == b->local && a->remote == b->remote &&
+                     a->networkIndex == b->networkIndex &&
+                     memcmp(a->identifier, b->identifier, sizeof(a->identifier)) == 0;
+          }
+          static bool moes_binding_still_matches(uint8_t index, uint16_t cluster,
+                                                 const sl_zigbee_binding_table_entry_t *target) {
+              sl_zigbee_binding_table_entry_t current;
+              return sl_zigbee_get_binding(index, &current) == SL_STATUS_OK &&
+                     current.clusterId == cluster && moes_same_target(&current, target);
+          }
+          static void moes_poll_update(void) {
+              bool active = false;
+              for (unsigned i = 0; i < MOES_FIXED_SLOTS; ++i) active |= moes_pending[i].active;
+              if (active) {
+                  if (!(sl_zigbee_af_get_current_app_tasks_cb() & SL_ZIGBEE_AF_FORCE_SHORT_POLL)) {
+                      sl_zigbee_af_add_to_current_app_tasks_cb(SL_ZIGBEE_AF_FORCE_SHORT_POLL);
+                      moes_owns_short_poll = true;
+                  }
+              } else if (moes_owns_short_poll) {
+                  sl_zigbee_af_remove_from_current_app_tasks_cb(SL_ZIGBEE_AF_FORCE_SHORT_POLL);
+                  moes_owns_short_poll = false;
+              }
+          }
+          static void moes_finish(moes_fixed_pending_t *p) {
+              p->active = false;
+              hal_tasks_unschedule(&p->timer);
+              moes_poll_update();
+          }
+          static void moes_timeout(void *arg) {
+              moes_fixed_pending_t *p = arg;
+              if (p->active) moes_finish(p);
+          }
+          void moes_fixed_cancel(uint8_t endpoint) {
+              if (endpoint >= 1 && endpoint <= MOES_FIXED_SLOTS && moes_pending[endpoint-1].active)
+                  moes_finish(&moes_pending[endpoint-1]);
+          }
+          static sl_status_t moes_send(uint8_t index, uint8_t source_ep, uint8_t dest_ep,
+                                      uint16_t cluster, uint8_t *frame, uint16_t size) {
+              sl_zigbee_aps_frame_t aps = {0};
+              aps.profileId = 0x0104;
+              aps.clusterId = cluster;
+              aps.sourceEndpoint = source_ep;
+              aps.destinationEndpoint = dest_ep;
+              aps.options = SL_ZIGBEE_APS_OPTION_RETRY | SL_ZIGBEE_APS_OPTION_ENABLE_ROUTE_DISCOVERY;
+              return sl_zigbee_af_send_unicast(SL_ZIGBEE_OUTGOING_VIA_BINDING, index, &aps, size, frame);
+          }
+          bool moes_fixed_toggle(uint8_t endpoint, uint8_t pct, uint16_t transition_ms) {
+              if (endpoint < 1 || endpoint > MOES_FIXED_SLOTS || pct < 1 || pct > 100) return false;
+              moes_fixed_pending_t *p = &moes_pending[endpoint-1];
+              moes_fixed_cancel(endpoint);
+              unsigned n = sl_zigbee_get_binding_table_size();
+              unsigned on = 0xff, level = 0xff;
+              sl_zigbee_binding_table_entry_t entry, target;
+              for (unsigned i = 0; i < n; ++i) {
+                  if (sl_zigbee_get_binding(i, &entry) != SL_STATUS_OK || entry.local != endpoint ||
+                      entry.clusterId != 0x0006 || entry.type == SL_ZIGBEE_UNUSED_BINDING) continue;
+                  if (on != 0xff || entry.type != SL_ZIGBEE_UNICAST_BINDING) return false;
+                  on = i; target = entry;
+              }
+              if (on == 0xff) return false;
+              for (unsigned i = 0; i < n; ++i) {
+                  if (sl_zigbee_get_binding(i, &entry) == SL_STATUS_OK && entry.clusterId == 0x0008 &&
+                      moes_same_target(&entry, &target)) { level = i; break; }
+              }
+              if (level == 0xff) return false;
+              if (!p->initialized) {
+                  p->timer.handler = moes_timeout;
+                  p->timer.arg = p;
+                  hal_tasks_init(&p->timer);
+                  p->initialized = true;
+              }
+              p->endpoint = endpoint; p->on_index = on; p->level_index = level;
+              p->target = target; p->pct = pct; p->transition_ms = transition_ms;
+              p->sequence = sl_zigbee_af_next_sequence();
+              // Global client->server Read Attributes, attribute OnOff 0x0000.
+              uint8_t read[] = {0x10, p->sequence, 0x00, 0x00, 0x00};
+              p->active = true;
+              moes_poll_update();
+              hal_tasks_schedule(&p->timer, MOES_FIXED_TIMEOUT_MS);
+              if (moes_send(p->on_index, endpoint, target.remote, 0x0006, read, sizeof(read)) != SL_STATUS_OK)
+                  moes_finish(p);
+              return true; // once selected, never fall back to a second, blind Toggle
+          }
+          static bool moes_fixed_response(sl_zigbee_af_cluster_command_t *cmd) {
+              if (cmd->clusterSpecific || cmd->mfgSpecific || cmd->direction != 1 ||
+                  cmd->commandId != 0x01 || cmd->apsFrame->clusterId != 0x0006) return false;
+              uint8_t ep = cmd->apsFrame->destinationEndpoint;
+              if (ep < 1 || ep > MOES_FIXED_SLOTS) return false;
+              moes_fixed_pending_t *p = &moes_pending[ep-1];
+              if (!p->active || p->sequence != cmd->seqNum || p->target.remote != cmd->apsFrame->sourceEndpoint ||
+                  p->target.networkIndex != cmd->networkIndex) return false;
+              if (!moes_binding_still_matches(p->on_index, 0x0006, &p->target) ||
+                  !moes_binding_still_matches(p->level_index, 0x0008, &p->target)) {
+                  moes_finish(p); return false;
+              }
+              // Match source to the current binding; reject unrelated responses.
+              sl_802154_long_addr_t eui;
+              bool source_ok = sl_zigbee_lookup_eui64_by_node_id(cmd->source, eui) == SL_STATUS_OK
+                  ? memcmp(eui, p->target.identifier, sizeof(eui)) == 0
+                  : sl_zigbee_get_binding_remote_node_id(p->on_index) == cmd->source;
+              if (!source_ok) return false;
+              if (cmd->bufLen < (unsigned)cmd->payloadStartIndex + 5) {
+                  moes_finish(p); return true;
+              }
+              const uint8_t *v = cmd->buffer + cmd->payloadStartIndex;
+              if (v[0] != 0 || v[1] != 0 || v[2] != 0 || v[3] != 0x10 || v[4] > 1) {
+                  moes_finish(p); return true;
+              }
+              // Use the source of the validated response for the matching Level binding too.
+              sl_zigbee_set_binding_remote_node_id(p->level_index, cmd->source);
+              if (v[4]) {
+                  uint8_t off[] = {0x11, sl_zigbee_af_next_sequence(), 0x00};
+                  moes_send(p->on_index, ep, p->target.remote, 0x0006, off, sizeof(off));
+              } else {
+                  uint8_t level = (uint8_t)(((unsigned)p->pct * 254 + 50) / 100);
+                  uint16_t ds = (p->transition_ms + 50) / 100;
+                  uint8_t move[] = {0x11, sl_zigbee_af_next_sequence(), 0x04, level,
+                                    (uint8_t)ds, (uint8_t)(ds >> 8)};
+                  moes_send(p->level_index, ep, p->target.remote, 0x0008, move, sizeof(move));
+              }
+              moes_finish(p);
+              return true;
+          }
+          '''
+          edit(p, 'bool sl_zigbee_af_pre_command_received_cb(sl_zigbee_af_cluster_command_t *cmd) {\n    (void)cmd;\n    notify_zcl_activity();\n    return false;\n}', impl + '''
+          bool sl_zigbee_af_pre_command_received_cb(sl_zigbee_af_cluster_command_t *cmd) {
+              notify_zcl_activity();
+              return moes_fixed_response(cmd);
+          }''')
+          # New attributes in generated converter, per endpoint. 0 = previous.
+          j = 'helper_scripts/templates/switch_custom.js.jinja'
+          edit(j, '    confirmReleaseMs: (endpointNames) =>', '''    onBrightness: (endpointNames) =>
+                  numeric({
+                      name: "switch_on_brightness", endpointNames,
+                      cluster: "genOnOffSwitchCfg",
+                      attribute: {ID: 0xff0a, type: Zcl.DataType.UINT8},
+                      description: "Confirmed single click: 0 = previous brightness, 1-100 = fixed brightness (one direct OnOff + Level binding to the same dimmer).",
+                      valueMin: 0, valueMax: 100, valueStep: 1, unit: "%", entityCategory: "config",
+                  }),
+              onTransition: (endpointNames) =>
+                  numeric({
+                      name: "switch_on_transition_ms", endpointNames,
+                      cluster: "genOnOffSwitchCfg",
+                      attribute: {ID: 0xff0b, type: Zcl.DataType.UINT16},
+                      description: "Fixed brightness turn-on transition; rounded to 100 ms by Zigbee.",
+                      valueMin: 0, valueMax: 10000, valueStep: 100, unit: "ms", entityCategory: "config",
+                  }),
+              confirmReleaseMs: (endpointNames) =>''')
+          edit(j, '            romasku.confirmReleaseMs({{device.switchNames | tojson }}),', '''            romasku.confirmReleaseMs({{device.switchNames | tojson }}),
+                      romasku.onBrightness({{device.switchNames | tojson }}),
+                      romasku.onTransition({{device.switchNames | tojson }}),''')
+          PY
+          git add src helper_scripts/templates/switch_custom.js.jinja
+          printf '1.1.5\n' > VERSION
+          git add VERSION
+          git commit -m "Moes multi-click build with fixed brightness"
+          printf 'base=%s\nfeature=%s\n' "$BASE" "$FEATURE" > /tmp/moes-source.txt
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make python3 python3-venv yq unzip wget gcc-arm-none-eabi srecord
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Silicon Labs tools
+        uses: actions/cache@v4
+        with:
+          path: silabs_tools
+          key: silabs-tools-2025.6.2
+
+      - name: Install Silicon Labs SDK only
+        run: |
+          make silabs/tools/all
+          make setup_venv
+
+      - name: Add Moes definitions for this build
+        run: |
+          source .venv/bin/activate
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          p = Path('device_db.yaml')
+          db = yaml.safe_load(p.read_text())
+          base = db['REMOTE_TUYA_TS0041']
+          variants = [
+              ('REMOTE_TUYA_SWITCH_TS0042_DF', 'TS0042', 'dfgbtub0', 'TS0042-DF', 'SA4d;IC0i;SB0d;ID1i;', 50001),
+              ('REMOTE_TUYA_SWITCH_TS0043_2', 'TS0043', 'w8jwkczz', 'TS0043-W8', 'SA4d;IC0i;SB0d;ID1i;SA3d;IC2i;', 50002),
+          ]
+          assert base['config_str'] == '4upl1fcj;TS0041-TUYA;SA4d;IC0i;BTA0;M;'
+          assert base['firmware_image_type'] == 43579
+          selected = {'REMOTE_TUYA_TS0041': dict(base)}
+          for key, stock, manufacturer, model, pins, image_type in variants:
+              for other_key, other in db.items():
+                  if other_key != key and other.get('firmware_image_type') == image_type:
+                      raise SystemExit(f'OTA image type {image_type} already used by {other_key}')
+                  if other_key != key and str(other.get('config_str', '')).split(';')[1:2] == [model]:
+                      raise SystemExit(f'Model {model} already defined by {other_key}')
+              entry = dict(base)
+              entry.update(human_name=f'Moes {stock} wireless switch', category='remote',
+                           power='CR2430', neutral='without', output='nothing', device_type='end_device',
+                           stock_model_name=stock, stock_manufacturer_name='_TZ3000_' + manufacturer,
+                           stock_converter_manufacturer='Tuya', stock_converter_model=stock,
+                           override_z2m_device=None, tuya_module='ZS3L', mcu_family='Silabs',
+                           mcu='EFR32MG21A020F768IM32',
+                           config_str=f'{manufacturer};{model};{pins}BTA0;M;', alt_config_str=None,
+                           old_manufacturer_names=None, old_zb_models=None,
+                           stock_manufacturer_id=None, stock_image_type=None,
+                           firmware_image_type=image_type, build=True, status='mostly_supported',
+                           info='SWD installation; test each button and binding before deployment.',
+                           threads=None, store=None)
+              db[key] = selected[key] = entry
+              print(key, entry['config_str'], image_type)
+          p.write_text(yaml.safe_dump(db, sort_keys=False, allow_unicode=True))
+          Path('moes_device_db.yaml').write_text(yaml.safe_dump(selected, sort_keys=False, allow_unicode=True))
+          PY
+
+      - name: Build three End Device firmwares only
+        run: |
+          source .venv/bin/activate
+          make tools/clean_z2m_index
+          mkdir -p dist/TS0041 dist/TS0042 dist/TS0043
+          for spec in 'TS0041 REMOTE_TUYA_TS0041' 'TS0042 REMOTE_TUYA_SWITCH_TS0042_DF' 'TS0043 REMOTE_TUYA_SWITCH_TS0043_2'; do
+            read -r short board <<< "$spec"
+            BOARD="$board" DEVICE_TYPE=end_device make board/build FILE_VERSION=0x11053000
+            find build/silabs/zigbee/build/release -maxdepth 1 -type f \( \
+              -name '*.elf' -o -name '*.map' -o -name '*.axf' -o -name zigbee.out \) -exec cp {} "dist/$short/" \;
+          done
+
+      - name: Prepare firmware, bootloader and full flash HEX
+        run: |
+          mkdir -p dist/TS0041 dist/TS0042 dist/TS0043
+          boot=bin/efr32mg21_bootloader_generic.s37
+          if [ ! -s "$boot" ]; then
+            make silabs/bootloader_build
+            boot=build/silabs/bootloader/build/release/bootloader.s37
+          fi
+          test -s "$boot"
+          cp "$boot" dist/efr32mg21_bootloader_generic.s37
+          for spec in 'TS0041 REMOTE_TUYA_TS0041 TS0041-TUYA' 'TS0042 REMOTE_TUYA_SWITCH_TS0042_DF TS0042-DF' 'TS0043 REMOTE_TUYA_SWITCH_TS0043_2 TS0043-W8'; do
+            read -r short board model <<< "$spec"
+            dir="bin/end_device/${board}_END_DEVICE"
+            shopt -s nullglob
+            apps=("$dir"/*.s37)
+            if [ "${#apps[@]}" -ne 1 ]; then
+              echo "Expected exactly one application S37 in $dir" >&2
+              exit 1
+            fi
+            cp "${apps[0]}" "$dir"/*.zigbee "dist/$short/"
+            srec_cat "$boot" -Motorola "${apps[0]}" -Motorola -o "dist/$short/${model}_full_flash.hex" -Intel
+            srec_info "dist/$short/${model}_full_flash.hex" -Intel
+          done
+
+      - name: Generate converter and local OTA index for three models
+        run: |
+          source .venv/bin/activate
+          python3 helper_scripts/make_z2m_custom_converters.py moes_device_db.yaml > dist/moes_custom.js
+          cp moes_device_db.yaml dist/
+          git rev-parse HEAD > dist/source_commit.txt
+          cp /tmp/moes-source.txt dist/source_base_and_feature.txt
+          python3 - <<'PY'
+          import json, struct, shutil
+          from pathlib import Path
+          root = Path('dist')
+          image_dir = root / 'images' / 'moes_brightness'
+          image_dir.mkdir(parents=True, exist_ok=True)
+          index = []
+          for short, model, manuf, image_type in [
+              ('TS0041', 'TS0041-TUYA', '4upl1fcj', 43579),
+              ('TS0042', 'TS0042-DF', 'dfgbtub0', 50001),
+              ('TS0043', 'TS0043-W8', 'w8jwkczz', 50002),
+          ]:
+              files = [p for p in (root / short).glob('*.zigbee') if not p.name.endswith('-forced.zigbee')]
+              assert len(files) == 1, (short, files)
+              src = files[0]
+              data = src.read_bytes()
+              magic, hdr_version, hdr_len, fields, code, typ, version = struct.unpack_from('<IHHHHHI', data)
+              assert (magic, code, typ, version) == (0x0BEEF11E, 4169, image_type, 0x11053000), (short, code, typ, hex(version))
+              assert struct.unpack_from('<I', data, 52)[0] == len(data), short
+              name = f'{model}-1.1.5-brightness.zigbee'
+              shutil.copyfile(src, image_dir / name)
+              index.append({'url': f'images/moes_brightness/{name}', 'modelId': model,
+                            'manufacturerName': [manuf], 'manufacturerCode': code,
+                            'imageType': typ, 'fileVersion': version})
+          (root / 'moes_brightness_ota_index.json').write_text(json.dumps(index, indent=2) + '\n')
+          PY
+          node --check dist/moes_custom.js
+          grep -q "switch_on_brightness" dist/moes_custom.js
+          grep -q "switch_on_transition_ms" dist/moes_custom.js
+          (cd dist && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+
+      - name: Upload firmware archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: Moes-TS0041-TS0042-TS0043-FixedBrightness
+          path: dist/
+          if-no-files-found: error
