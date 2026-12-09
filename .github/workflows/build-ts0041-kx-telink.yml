@@ -1,0 +1,192 @@
+name: Build TS0041-KX Telink MultiClick
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply same pinned MultiClick changes as Moes
+        run: |
+          git config user.name 'Telink CI'
+          git config user.email 'telink-ci@example.invalid'
+          git fetch --no-tags https://github.com/szbotms/tuya-zigbee-switch.git refs/heads/feat/multiclick-phase2-binding:refs/remotes/multiclick/phase2
+          BASE=dbeade2c0a98135882c7ea994fdcff918fb814e7
+          FEATURE=$(git rev-parse 'dbc9310^{commit}')
+          START=$(git rev-parse '33a47c1^')
+          git merge-base --is-ancestor 33a47c1 "$FEATURE"
+          git merge-base --is-ancestor 86ed45f "$FEATURE"
+          git checkout --detach "$BASE"
+          git diff --binary "$START" "$FEATURE" > /tmp/ts0041-kx.patch
+          git apply --3way --index /tmp/ts0041-kx.patch
+          grep -q 'max_press_count' helper_scripts/templates/switch_custom.js.jinja
+          grep -q 'single_click' helper_scripts/templates/switch_custom.js.jinja
+          printf '1.1.6\n' > VERSION
+          git add VERSION
+          git commit -m 'TS0041-KX experimental Telink MultiClick'
+          printf 'base=%s\nfeature=%s\n' "$BASE" "$FEATURE" > /tmp/kx-source.txt
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make python3 python3-venv yq unzip wget
+
+      - uses: actions/cache@v4
+        with:
+          path: telink_tools
+          key: telink-tools-v3.7.2.0
+
+      - name: Install Telink SDK only
+        run: |
+          make telink/tools/all
+          make setup_venv
+
+      - name: Add experimental board
+        run: |
+          source .venv/bin/activate
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+          p = Path('device_db.yaml')
+          db = yaml.safe_load(p.read_text())
+          key = 'REMOTE_TUYA_TS0041_KX'
+          model = 'TS0041-KX'
+          image_type = 50003
+          assert key not in db
+          assert all(d.get('firmware_image_type') != image_type for d in db.values())
+          assert all(str(d.get('config_str', '')).split(';')[1:2] != [model] for d in db.values())
+          base = db['REMOTE_IHSENO_BUTTON_TS0041']
+          assert base['mcu_family'] == 'Telink'
+          entry = dict(base)
+          entry.update(human_name='Tuya TS0041 KX experimental', category='remote',
+                       power='CR2032', neutral='without', output='nothing', device_type='end_device',
+                       stock_model_name='TS0041', stock_manufacturer_name='_TZ3000_kxaow5ki',
+                       stock_converter_manufacturer='Tuya', stock_converter_model='TS0041',
+                       override_z2m_device=None, tuya_module='ZT3L', mcu_family='Telink',
+                       mcu='TLSR8258', config_str='kxaow5ki;TS0041-KX;BB5u;SD2u;ID4;BTC5;M;',
+                       alt_config_str=None, old_manufacturer_names=None, old_zb_models=None,
+                       stock_manufacturer_id=4417, stock_image_type=54179,
+                       firmware_image_type=image_type, build=True, status='in_progress',
+                       info='Experimental: verify GPIO, polarity and battery ADC before flashing.',
+                       threads=None, store=None)
+          db[key] = entry
+          p.write_text(yaml.safe_dump(db, sort_keys=False, allow_unicode=True))
+          Path('kx_device_db.yaml').write_text(yaml.safe_dump({key: entry}, sort_keys=False))
+          print(entry['config_str'])
+          PY
+
+      - name: Build only TS0041-KX end device and package OTA
+        run: |
+          source .venv/bin/activate
+          make tools/clean_z2m_index
+          BOARD=REMOTE_TUYA_TS0041_KX DEVICE_TYPE=end_device make board/build FILE_VERSION=0x11063000
+          mkdir -p dist/images/ts0041_kx dist/recovery
+          dir=bin/end_device/REMOTE_TUYA_TS0041_KX_END_DEVICE
+          shopt -s nullglob
+          bins=("$dir"/*.bin)
+          test "${#bins[@]}" = 1
+          cp "${bins[0]}" dist/recovery/TS0041-KX-custom.bin
+          cp build/telink/*.elf build/telink/*.lst dist/recovery/
+          cp kx_device_db.yaml dist/
+          cp /tmp/kx-source.txt dist/source_base_and_feature.txt
+          git rev-parse HEAD > dist/source_commit.txt
+          python3 - <<'PY'
+          import binascii, hashlib, json, shutil, struct
+          from pathlib import Path
+          src = Path('bin/end_device/REMOTE_TUYA_TS0041_KX_END_DEVICE')
+          dst = Path('dist')
+          images = dst / 'images/ts0041_kx'
+          payloads = []
+          for migration in (True, False):
+              files = [p for p in src.glob('*.zigbee') if (p.name.endswith('-from_tuya.zigbee') if migration else not p.name.endswith(('-from_tuya.zigbee', '-forced.zigbee')))]
+              assert len(files) == 1, files
+              data = files[0].read_bytes()
+              magic, hv, hl, fc, code, typ, ver = struct.unpack_from('<IHHHHHI', data)
+              expected = (4417, 54179, 0xffffffff) if migration else (4417, 50003, 0x11063000)
+              assert magic == 0x0beef11e and hl >= 56 and (code, typ, ver) == expected, (files[0], code, typ, hex(ver))
+              assert struct.unpack_from('<I', data, 52)[0] == len(data)
+              tag, size = struct.unpack_from('<HI', data, hl)
+              payload = data[hl+6:]
+              assert tag == 0 and size == len(payload)
+              assert payload[6:8] == b'\x5d\x02'
+              assert int.from_bytes(payload[2:6], 'little') == 0x11063000
+              assert int.from_bytes(payload[0x18:0x1c], 'little') == len(payload)
+              assert (binascii.crc32(payload[:-4]) ^ 0xffffffff) == int.from_bytes(payload[-4:], 'little')
+              payloads.append(payload)
+              name = 'TS0041-KX-1.1.6-' + ('from_tuya' if migration else 'normal') + '.zigbee'
+              shutil.copyfile(files[0], images / name)
+              entry = dict(url=f'images/ts0041_kx/{name}', modelId='TS0041' if migration else 'TS0041-KX',
+                           manufacturerName=['_TZ3000_kxaow5ki' if migration else 'kxaow5ki'],
+                           manufacturerCode=code, imageType=typ, fileVersion=ver,
+                           fileSize=len(data), sha512=hashlib.sha512(data).hexdigest())
+              index = 'ts0041_kx_migration_index.json' if migration else 'ts0041_kx_update_index.json'
+              (dst / index).write_text(json.dumps([entry], indent=2) + '\n')
+              print(index, entry)
+          assert payloads[0] == payloads[1], 'Migration and normal OTA payloads differ'
+          PY
+
+      - name: Generate standalone converter with stock action names
+        run: |
+          source .venv/bin/activate
+          python3 helper_scripts/make_z2m_custom_converters.py kx_device_db.yaml > dist/ts0041_kx.js
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('dist/ts0041_kx.js')
+          s = p.read_text()
+          start = s.index('    switchGestures: (switchNames)')
+          end = s.index('    maxPressCount:', start)
+          new = '''    switchGestures: (switchNames) => {
+                  const actionName = (index, suffix) => {
+                      const event = suffix === "single_hold" ? "hold" : suffix;
+                      return switchNames.length === 1 ? event : `${index + 1}_${event}`;
+                  };
+                  return {
+                      isModernExtend: true,
+                      exposes: [presets.action(switchNames.flatMap((name, index) =>
+                          Object.values(switchActionSuffix).map((suffix) => actionName(index, suffix))))],
+                      fromZigbee: [{
+                          cluster: "genMultistateInput",
+                          type: ["attributeReport"],
+                          convert: (model, msg) => {
+                              const index = msg.endpoint.ID - 1;
+                              const value = msg.data[0xff00];
+                              const suffix = Number.isInteger(value) ? switchActionSuffix[value] : undefined;
+                              if (switchNames[index] && suffix) return {action: actionName(index, suffix)};
+                          },
+                      }],
+                  };
+              },
+          '''
+          p.write_text(s[:start] + new + s[end:])
+          PY
+          node --check dist/ts0041_kx.js
+          node <<'JS'
+          const fs = require('fs'), vm = require('vm'), assert = require('assert');
+          const s = fs.readFileSync('dist/ts0041_kx.js', 'utf8');
+          const suffix = s.slice(s.indexOf('const switchActionSuffix ='), s.indexOf('const romasku ='));
+          const method = s.slice(s.indexOf('    switchGestures: (switchNames)'), s.indexOf('    maxPressCount:'));
+          const factory = vm.runInNewContext(suffix + '\n({' + method + '}).switchGestures', {presets:{action: x => x}});
+          const ext = factory(['switch']);
+          const convert = ext.fromZigbee[0].convert;
+          for (const [value, expected] of [[5,'single'],[7,'double'],[10,'triple'],[2,'hold']]) {
+            assert.equal(convert(null,{endpoint:{ID:1},data:{65280:value}}).action, expected);
+            assert(ext.exposes[0].includes(expected));
+          }
+          assert.equal(convert(null,{endpoint:{ID:1},data:{presentValue:0}}),undefined);
+          assert.equal(convert(null,{endpoint:{ID:2},data:{65280:7}}),undefined);
+          JS
+          (cd dist && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TS0041-KX-Telink-MultiClick
+          path: dist/
+          if-no-files-found: error
